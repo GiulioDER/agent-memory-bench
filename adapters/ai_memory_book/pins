@@ -1,0 +1,5 @@
+# CPython 3.12.16 on Linux x86_64 with SQLite FTS5. No product daemon or image.
+# Install with pip install -r pins. Point AI_MEMORY_BOOK_VENV at this dedicated venv.
+# v0.13.0 release tag 4977ebc13e9da10a8fa4cb95f39e2c533aabe790
+ai-memory-book[mcp] @ https://github.com/Afloat16/AI-Memory-Book/releases/download/v0.13.0/ai_memory_book-0.13.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=340579e1fabcce75a6e05d5c38fbe22601f116b055fceb3972bcd737f0f680fe
+mcp==1.29.0
