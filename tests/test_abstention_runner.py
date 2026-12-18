@@ -461,3 +461,14 @@ def test_retired_tasks_are_excluded_and_announced(capsys):
     quiet = selection_for("absent", announce=False)
     assert quiet == tasks
     assert not capsys.readouterr().out
+
+
+def test_rs1_prefetch_pair_is_classified_as_memoryless_prefetch() -> None:
+    """RS-1's pair hands the agent evidence and no memory tool, like the C6/C7 prefetch pair.
+
+    Red proof: removing ``aml_rs1_off`` and ``aml_rs1_on`` from ``NON_MEMORY_ARMS`` makes
+    ``_classify_arms`` refuse them with SystemExit.
+    """
+    from scripts.abstention import _classify_arms
+
+    _classify_arms(["aml_rs1_off", "aml_rs1_on"])

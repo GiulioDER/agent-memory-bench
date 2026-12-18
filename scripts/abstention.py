@@ -454,6 +454,8 @@ NON_MEMORY_ARMS = frozenset(
         "recall_prefetch",
         "aml_c6_prefetch",
         "aml_c7_prefetch",
+        "aml_rs1_off",
+        "aml_rs1_on",
     }
 )
 
