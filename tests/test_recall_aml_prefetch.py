@@ -420,3 +420,106 @@ def test_hosted_prefetch_arms_are_self_ingesting_reference_tracks() -> None:
     assert "aml_c7_prefetch" in pilot.SELF_INGESTING_ARMS
     assert "aml_c6_prefetch" not in pilot.MEMORY_ARMS
     assert "aml_c7_prefetch" not in pilot.MEMORY_ARMS
+
+
+def _rs1_env(monkeypatch: pytest.MonkeyPatch, client: _Client) -> dict[str, Path]:
+    monkeypatch.setenv("RECALL_AML_RS1_OFF_BASE_URL", "https://rs1-off.invalid")
+    monkeypatch.setenv("RECALL_AML_RS1_ON_BASE_URL", "https://rs1-on.invalid")
+    monkeypatch.setenv("RECALL_AML_RS1_OFF_API_KEY", "off-secret")
+    monkeypatch.setenv("RECALL_AML_RS1_ON_API_KEY", "on-secret")
+    monkeypatch.setattr(hosted_module, "HostedAmlClient", lambda _url, _key: client)
+    return {}
+
+
+def test_rs1_arms_share_one_store_and_keep_their_served_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RS-1's off arm fills the store without clearing it, and both arms record what they served.
+
+    Red proof: removing the ``if self.delete_first`` guard in ``HostedAmlPrefetchAdapter.ingest``
+    sends ``/v1/delete`` and fails the no-delete assertion; removing the ``keep_items`` block in
+    ``build_for_task`` fails with KeyError on ``served_items``.
+    """
+    client = _Client(pilot.RS1_VARIANT)
+    _rs1_env(monkeypatch, client)
+    static = tmp_path / "static.md"
+    static.write_text("Repository instructions", encoding="utf-8")
+    off = pilot.adapter_for("aml_rs1_off", {"claude_md": static}, tmp_path, {})
+    on = pilot.adapter_for("aml_rs1_on", {"claude_md": static}, tmp_path, {})
+
+    off.ingest(_corpus(tmp_path), "amb-rs1")
+    spec = on.build_for_task(tmp_path / "unused", "amb-rs1", "ts-a", "Fix the parser")
+
+    assert all(call[1] != "/v1/delete" for call in client.calls)
+    assert len([call for call in client.calls if call[1] == "/v1/add"]) == 2
+    served = spec.metadata["memory_diagnostic"]["served_items"]
+    assert [item["content"] for item in served] == [
+        "first ranked evidence",
+        "second ranked evidence",
+    ]
+    assert [item["rank"] for item in served] == [1, 2]
+
+
+def test_prepare_rs1_ingests_only_through_the_off_arm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The on arm reads the off arm's store, so preparation must ingest once and search twice.
+
+    Red proof: ingesting every arm of the pair in ``prepare_hosted_prefetch`` (dropping the
+    ``SELF_INGESTING_ARMS`` test) returns a second report, for ``aml_rs1_on``, and fails the reports
+    assertion.
+    """
+    calls: list[tuple[str, ...]] = []
+
+    class FakeAdapter:
+        def __init__(self, arm: str) -> None:
+            self.arm = arm
+
+        def ingest(self, corpus: CorpusManifest, namespace: str) -> IngestReport:
+            calls.append(("ingest", self.arm, namespace))
+            return IngestReport(arm=self.arm, namespace=namespace, sessions_offered=1)
+
+        def build_for_task(self, session_dir, namespace, task_id, user_input) -> ArmSpec:
+            calls.append(("search", self.arm, task_id))
+            return ArmSpec(arm=self.arm, metadata={"memory_diagnostic": {
+                "query_sha256": "q", "result_sha256": "r", "hit_count": 1,
+                "prefetch_wall_time_ms": 1.0, "served_items": [{"rank": 1}],
+            }})
+
+    adapters = {arm: FakeAdapter(arm) for arm in pilot.RS1_ARMS}
+
+    class FakeRegistry:
+        def get(self, arm: str) -> FakeAdapter:
+            return adapters[arm]
+
+    monkeypatch.setattr(
+        pilot, "adapter_for", lambda arm, bundle, staging, texts, oracle_catalog=None: adapters[arm]
+    )
+    reports, _specs = pilot.prepare_hosted_prefetch(
+        registry=FakeRegistry(),
+        corpus=CorpusManifest(root=tmp_path, sessions={"one.jsonl": "digest"}),
+        tasks=[SimpleNamespace(task_id="ts-one", prompt="first prompt")],
+        run_arms=pilot.RS1_ARMS,
+        bundles={"ts-one": {}},
+        staging=tmp_path / "staging",
+        texts={},
+        namespace="amb-rs1",
+        output_dir=tmp_path,
+    )
+
+    assert [report.arm for report in reports] == ["aml_rs1_off"]
+    assert calls == [
+        ("ingest", "aml_rs1_off", "amb-rs1"),
+        ("search", "aml_rs1_off", "ts-one"),
+        ("search", "aml_rs1_on", "ts-one"),
+    ]
+
+
+def test_rs1_on_arm_without_its_off_arm_is_refused() -> None:
+    """Without the off arm nothing fills the store the on arm searches.
+
+    Red proof: making ``check_rs1_pair`` return without checking fails with DID NOT RAISE.
+    """
+    with pytest.raises(ValueError, match="run both arms together"):
+        pilot.check_rs1_pair(("claude_md", "aml_rs1_on"))
+    pilot.check_rs1_pair(pilot.RS1_ARMS)

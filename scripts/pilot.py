@@ -181,6 +181,7 @@ ARMS = (
     "mempalace", "recall_prefetch", "oracle_memory", "cachly", "graphiti", "supermemory",
     "claude_mem",
     "aml_c6_prefetch", "aml_c7_prefetch",
+    "aml_rs1_off", "aml_rs1_on",
 )
 DEFAULT_ARMS = ("bare", "claude_md", "recall")
 RECALL_GRAPH_FULLTOOLS_PROTOCOL_ARM = "recall_graph_fulltools_protocol"
@@ -260,8 +261,15 @@ MEMORY_ARMS = frozenset(
 SELF_INGESTING_ARMS = (
     "fs_grep", "mempalace", "cachly", "graphiti", "supermemory", "claude_mem",
     "aml_c6_prefetch", "aml_c7_prefetch",
+    "aml_rs1_off",
 )
 HOSTED_AML_PREFETCH_ARMS = ("aml_c6_prefetch", "aml_c7_prefetch")
+#: RE-call RS-1's coding A/B: two processes of one AML service over ONE store, the scope sentence
+#: off and on. Only the off arm ingests; the on arm reads the same rows, so the two arms' evidence
+#: differs only in the appended sentence.
+RS1_ARMS = ("aml_rs1_off", "aml_rs1_on")
+RS1_VARIANT = "C9_routed_specialists_grounded_graph_atomic"
+HOSTED_PREFETCH_PAIRS = (HOSTED_AML_PREFETCH_ARMS, RS1_ARMS)
 
 #: Arms that are a static system-prompt file and nothing else.
 STATIC_ARMS = frozenset({"placebo", "claude_md", "protocol"})
@@ -903,7 +911,39 @@ def adapter_for(
             api_key_env=api_key_env,
             peer_api_key_env=peer_api_key_env,
         )
+    if arm in RS1_ARMS:
+        side, peer = ("OFF", "ON") if arm == "aml_rs1_off" else ("ON", "OFF")
+        return HostedAmlPrefetchAdapter(
+            name=arm,
+            expected_variant=RS1_VARIANT,
+            base_url_env=f"RECALL_AML_RS1_{side}_BASE_URL",
+            staging_root=staging,
+            base_prompt_file=static,
+            api_key_env=f"RECALL_AML_RS1_{side}_API_KEY",
+            peer_api_key_env=f"RECALL_AML_RS1_{peer}_API_KEY",
+            delete_first=False,
+            keep_items=True,
+        )
     raise ValueError(f"no adapter for arm {arm!r}")
+
+
+def check_rs1_pair(run_arms: tuple[str, ...]) -> None:
+    """RS-1's on arm only reads: run without its off arm, nothing fills the store it searches."""
+
+    if "aml_rs1_on" in run_arms and "aml_rs1_off" not in run_arms:
+        raise ValueError("aml_rs1_on reads the store aml_rs1_off fills; run both arms together")
+
+
+def hosted_prefetch_pair(run_arms: tuple[str, ...]) -> tuple[str, str]:
+    """The one hosted prefetch pair a preparation runs: every arm of it, and no other pair."""
+
+    complete = [pair for pair in HOSTED_PREFETCH_PAIRS if all(arm in run_arms for arm in pair)]
+    if len(complete) != 1:
+        raise ValueError(
+            "--prepare-only requires exactly one complete hosted AML pair: "
+            + " or ".join(", ".join(pair) for pair in HOSTED_PREFETCH_PAIRS)
+        )
+    return complete[0]
 
 
 def build_registry(
@@ -946,18 +986,15 @@ def prepare_hosted_prefetch(
 ) -> tuple[list[IngestReport], dict[tuple[str, str], ArmSpec]]:
     """Ingest both hosted candidates and Search each distinct task prompt exactly once."""
 
-    missing = [arm for arm in HOSTED_AML_PREFETCH_ARMS if arm not in run_arms]
-    if missing:
-        raise ValueError(
-            "--prepare-only requires both hosted AML arms; missing " + ", ".join(missing)
-        )
+    pair = hosted_prefetch_pair(run_arms)
     reports: list[IngestReport] = []
-    for arm in HOSTED_AML_PREFETCH_ARMS:
-        reports.append(registry.get(arm).ingest(corpus, namespace))
+    for arm in pair:
+        if arm in SELF_INGESTING_ARMS:
+            reports.append(registry.get(arm).ingest(corpus, namespace))
 
     specs: dict[tuple[str, str], ArmSpec] = {}
     for task in tasks:
-        for arm in HOSTED_AML_PREFETCH_ARMS:
+        for arm in pair:
             adapter = adapter_for(
                 arm,
                 bundles[task.task_id],
@@ -1475,6 +1512,10 @@ async def main() -> int:
     unknown = [arm for arm in run_arms if arm not in ARMS]
     if unknown:
         raise SystemExit(f"unknown arms {unknown}; choose from {ARMS}")
+    try:
+        check_rs1_pair(run_arms)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     if bool(args.sequence_plan) != bool(args.heldout_manifest):
         raise SystemExit("--sequence-plan and --heldout-manifest must be supplied together")
     if args.prepare_only and args.sequence_plan:
@@ -1735,6 +1776,11 @@ async def main() -> int:
                     "result_sha256": diagnostic["result_sha256"],
                     "hit_count": diagnostic["hit_count"],
                     "prefetch_wall_time_ms": diagnostic["prefetch_wall_time_ms"],
+                    **(
+                        {"served_items": diagnostic["served_items"]}
+                        if "served_items" in diagnostic
+                        else {}
+                    ),
                 }
             )
         manifest_sha256, sessions_digest = preparation_corpus_digests(

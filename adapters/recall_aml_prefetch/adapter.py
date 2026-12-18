@@ -145,6 +145,8 @@ class HostedAmlPrefetchAdapter(MemoryAdapter):
         client: HostedAmlClient | None = None,
         add_workers: int | None = None,
         top_k: int = 10,
+        delete_first: bool = True,
+        keep_items: bool = False,
     ) -> None:
         self.name = name
         self.expected_variant = expected_variant
@@ -154,6 +156,10 @@ class HostedAmlPrefetchAdapter(MemoryAdapter):
         self.staging_root = Path(staging_root)
         self.base_prompt_file = Path(base_prompt_file)
         self.top_k = top_k
+        # RS-1's pair shares one store, filled once in a fresh database: a delete from the second
+        # arm would empty the first arm's evidence, and a repeated Add replays its receipt.
+        self.delete_first = delete_first
+        self.keep_items = keep_items
         workers = add_workers or int(os.environ.get("AMB_HOSTED_ADD_WORKERS", "3"))
         if workers < 1 or workers > 3:
             raise ValueError("hosted AML Add workers must be from 1 through 3")
@@ -180,7 +186,8 @@ class HostedAmlPrefetchAdapter(MemoryAdapter):
         corpus.verify()
         version = self._version()
         manifest_sha = _manifest_digest(corpus)
-        self.client.request("/v1/delete", {"user_id": namespace})
+        if self.delete_first:
+            self.client.request("/v1/delete", {"user_id": namespace})
         started = time.monotonic()
 
         def add_one(item: tuple[str, str]) -> int:
@@ -284,6 +291,16 @@ class HostedAmlPrefetchAdapter(MemoryAdapter):
             "injected_text_sha256": sha256_text(evidence),
             "injected_input_tokens": estimated_input_tokens(evidence),
         }
+        if self.keep_items:
+            diagnostic["served_items"] = [
+                {
+                    "rank": rank,
+                    "id": str(item.get("id", "")),
+                    "session_id": str(item.get("session_id", "")),
+                    "content": item.get("content", ""),
+                }
+                for rank, item in enumerate(data, start=1)
+            ]
         return ArmSpec(
             arm=self.name,
             bare=True,
@@ -306,6 +323,8 @@ class HostedAmlPrefetchAdapter(MemoryAdapter):
             "base_url_env": self.base_url_env,
             "api_key_env": self.api_key_env,
             "top_k": self.top_k,
+            "delete_first": self.delete_first,
+            "keep_items": self.keep_items,
             "add_workers": self.add_workers,
             "version": self._version(),
         }
